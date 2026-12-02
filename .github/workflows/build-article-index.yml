@@ -1,0 +1,320 @@
+name: Build Article Index
+
+on:
+  schedule:
+    # Three runs/day, times pinned for EDT (summer). GitHub cron is UTC-only and
+    # can't follow DST, so in winter (EST) these land ~1 hour earlier.
+    # Adjust the hours/count to taste — more runs = fresher thumbnails on
+    # gameday, at the cost of more Action minutes.
+    - cron: '0 13 * * *'    # 9:00 AM ET (EDT)
+    - cron: '0 16 * * *'    # 12:00 PM ET (EDT)
+    - cron: '0 2 * * *'     # 10:00 PM ET (EDT)
+  workflow_dispatch:   # lets you trigger a run manually from the Actions tab,
+                        # which also does a FULL_SCAN of the whole archive —
+                        # use this for the first run so articles.json isn't empty.
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # required so the final step can commit articles.json back to the repo
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scrape article sitemaps and hydrate thumbnails
+        env:
+          # Scheduled runs scan only the recent months (fast). A manual
+          # "Run workflow" (workflow_dispatch) does the full 2008->now archive.
+          FULL_SCAN: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          node --max-old-space-size=4096 << 'EOF'
+          const https = require('https');
+          const fs = require('fs');
+
+          // ---- STEP A: point these at your club ----
+          const DOMAIN = 'https://www.atlantafalcons.com'; // your club's site, no trailing slash
+          // Earliest year your /sitemap/html/articles/{year}/{month} archive goes back to.
+          // Check https://www.atlantafalcons.com/sitemap/html/articles/2008/1 (adjust the year)
+          // to find where the archive actually starts — going further back than that
+          // just wastes requests on sitemaps with no rows.
+          const FIRST_YEAR = 2008;   // verified: earliest Falcons sitemap rows appear in 2008/4
+
+          const MAX_THUMBS_PER_RUN = 1500;   // article pages fetched per run for og:image/desc
+          const MAX_DESC_BACKFILL  = 500;
+          const MAX_PUBLISHED_BACKFILL = 400; // recent articles to stamp with an exact publish time
+          const BATCH_SIZE = 5;
+
+          // Category / hub slugs that live under /news/ but are NOT individual articles.
+          // Most NFL club sites share a common CMS, so slugs like 'training-camp',
+          // 'draft-central', 'publications', and 'combine-app' are likely hub pages
+          // on your site too — but audit your own /news/ section before relying on
+          // this list, and add any club-specific hub/series slugs you find.
+          // Keep this set identical to the CATEGORY_SLUGS in read-next.template.html —
+          // a mismatch means a hub page could get treated as an article (or vice versa).
+          const CATEGORY_SLUGS = new Set([
+            'index','all','on-the-inside','where-are-they-now','training-camp',
+            'website-accessibility','draft-central','publications','publications-app',
+            'the-big-question','combine-app','sample-series',
+            // Falcons-specific hubs (audited on atlantafalcons.com — these URLs
+            // resolve to listing pages with no NewsArticle JSON-LD):
+            'draft','features','free-agency','mailbag','transactions'
+          ]);
+
+          function get(url) {
+            return new Promise((resolve, reject) => {
+              const req = https.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, res => {
+                if (res.statusCode === 301 || res.statusCode === 302) {
+                  return get(res.headers.location).then(resolve).catch(reject);
+                }
+                let data = '';
+                res.on('data', chunk => data += chunk);
+                res.on('end', () => resolve(data));
+              });
+              req.on('error', reject);
+              req.setTimeout(10000, () => { req.destroy(); reject(new Error('timeout')); });
+            });
+          }
+
+          function extractOgImage(html) {
+            const metaRegex = /<meta[^>]+>/gi;
+            let match;
+            while ((match = metaRegex.exec(html)) !== null) {
+              const tag = match[0];
+              if (tag.includes('og:image') || tag.includes('twitter:image')) {
+                const content = tag.match(/content="([^"]+)"/);
+                if (content && !content[1].startsWith('data:')) return content[1];
+              }
+            }
+            return '';
+          }
+
+          function extractDescription(html) {
+            const ogMatch = html.match(/<meta[^>]+property="og:description"[^>]+content="([^"]+)"/) ||
+                  html.match(/<meta[^>]+content="([^"]+)"[^>]+property="og:description"/);
+            if (ogMatch) return ogMatch[1];
+            const nameMatch = html.match(/<meta[^>]+name="description"[^>]+content="([^"]+)"/) ||
+                    html.match(/<meta[^>]+content="([^"]+)"[^>]+name="description"/);
+            return nameMatch ? nameMatch[1] : '';
+          }
+
+          // The sitemap only carries a DATE (no time), so same-day articles can't
+          // be ordered. The article page's JSON-LD has the exact publish instant
+          // ("datePublished":"2026-07-27T15:00:23.191Z"). Pull that so "read next"
+          // can order multiple-per-day posts correctly.
+          function extractPublished(html) {
+            const ld = html.match(/"datePublished"\s*:\s*"([^"]+)"/);
+            if (ld) return ld[1];
+            const meta = html.match(/<meta[^>]+property="article:published_time"[^>]+content="([^"]+)"/) ||
+                         html.match(/<meta[^>]+content="([^"]+)"[^>]+property="article:published_time"/);
+            return meta ? meta[1] : '';
+          }
+
+          function slugOf(url) {
+            const m = url.match(/\/news\/([^/?#]+)/);
+            return m ? m[1].toLowerCase() : '';
+          }
+
+          async function main() {
+            // ---- Load existing index so thumbnails/descriptions are sticky between runs ----
+            let existing = new Map();
+            try {
+              const data = JSON.parse(fs.readFileSync('articles.json', 'utf8'));
+              data.forEach(a => { if (a.url) existing.set(a.url, a); });
+              console.log(`Loaded ${existing.size} existing articles`);
+            } catch (e) {
+              console.log('No existing articles.json, starting fresh');
+            }
+
+            const articles = new Map(existing);
+            const now = new Date();
+
+            // ---- STEP 1: Scrape every monthly article sitemap ----
+            // Rows look like: <tr><td>2026-06-05</td><td><a href="/news/slug">Title</a></td></tr>
+            // Scheduled runs only need recent months — new articles land in the
+            // current month (or the prior month near a boundary). The full 2008->now
+            // archive is already stored in articles.json (sticky), so re-scanning it
+            // every 4 hours is wasted. Full scan runs only on manual workflow_dispatch.
+            const FULL_SCAN = process.env.FULL_SCAN === 'true';
+            const monthsToScan = [];
+            if (FULL_SCAN) {
+              for (let year = FIRST_YEAR; year <= now.getFullYear(); year++) {
+                for (let month = 1; month <= 12; month++) {
+                  if (year === now.getFullYear() && month > now.getMonth() + 1) continue;
+                  monthsToScan.push([year, month]);
+                }
+              }
+            } else {
+              const y = now.getFullYear(), m = now.getMonth() + 1;
+              monthsToScan.push([y, m]);                             // current month
+              monthsToScan.push(m === 1 ? [y - 1, 12] : [y, m - 1]); // previous month
+            }
+            console.log(`${FULL_SCAN ? 'FULL' : 'RECENT'} scan: ${monthsToScan.length} monthly sitemaps`);
+
+            for (const [year, month] of monthsToScan) {
+                const url = `${DOMAIN}/sitemap/html/articles/${year}/${month}`;
+                console.log(`Fetching ${url}`);
+
+                try {
+                  const html = await get(url);
+                  // Capture the date cell + the article anchor that follows it in the same row.
+                  const rowRegex = /<td[^>]*>\s*(\d{4}-\d{2}-\d{2})\s*<\/td>\s*<td[^>]*>\s*<a[^>]+href="([^"]*\/news\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/gi;
+                  let match;
+                  while ((match = rowRegex.exec(html)) !== null) {
+                    const date = match[1];
+                    const href = match[2];
+                    const title = match[3]
+                      .replace(/<[^>]+>/g, '')
+                      .replace(/&#x27;|&#39;/g, "'")
+                      .replace(/&#xA0;|&nbsp;/g, ' ')
+                      .replace(/&amp;/g, '&')
+                      .replace(/\s+/g, ' ')
+                      .trim();
+                    if (!href || !title) continue;
+
+                    const slug = slugOf(href);
+                    if (!slug || CATEGORY_SLUGS.has(slug)) continue;
+
+                    const fullUrl = href.startsWith('http') ? href : `${DOMAIN}${href}`;
+
+                    if (!articles.has(fullUrl)) {
+                      articles.set(fullUrl, { title, url: fullUrl, slug, date, thumb: '', desc: '' });
+                    } else {
+                      // Refresh title + date nightly so CMS edits get picked up.
+                      const a = articles.get(fullUrl);
+                      a.title = title;
+                      a.date = date;
+                      a.slug = slug;
+                    }
+                  }
+                } catch (e) {
+                  console.warn(`Skipping ${url}: ${e.message}`);
+                }
+
+                await new Promise(r => setTimeout(r, 120));
+            }
+
+            // ---- Only hydrate articles recent enough to appear in the widget ----
+            // The widget loads the newest RECENT_COUNT (300); older stories never
+            // surface, and many pre-2015 articles simply have no og:image/timestamp
+            // to fetch. Restricting hydration to a recent window stops every run from
+            // re-fetching ~11k un-hydratable historical pages (the old ~6-min runtime).
+            const HYDRATE_WINDOW = 500;   // headroom over RECENT_COUNT (300)
+            const hydratable = new Set(
+              Array.from(articles.values())
+                .sort((a, b) => (b.published || b.date || '').localeCompare(a.published || a.date || ''))
+                .slice(0, HYDRATE_WINDOW)
+                .map(a => a.url)
+            );
+
+            // ---- STEP 2: Hydrate thumbnail + description for articles missing a thumb ----
+            // Thumbnails are otherwise sticky (fetched once, never refetched). During
+            // gameday, thumbs on the newest articles can change mid-day, so always
+            // re-fetch the most recent RESCRAPE_LATEST regardless of whether a thumb
+            // already exists.
+            const RESCRAPE_LATEST = 5;
+            const latest = Array.from(articles.values())
+              .sort((a, b) => (b.published || b.date || '').localeCompare(a.published || a.date || ''))
+              .slice(0, RESCRAPE_LATEST);
+
+            const staleThumbs = Array.from(articles.values())
+              .filter(a => !a.thumb && hydratable.has(a.url))
+              .sort((a, b) => (b.date || '').localeCompare(a.date || ''));  // newest first
+
+            const needsThumbs = Array.from(new Map(
+              [...latest, ...staleThumbs].map(a => [a.url, a])
+            ).values()).slice(0, MAX_THUMBS_PER_RUN);
+
+            console.log(`Fetching thumbnails for ${needsThumbs.length} articles...`);
+
+            for (let i = 0; i < needsThumbs.length; i += BATCH_SIZE) {
+              const batch = needsThumbs.slice(i, i + BATCH_SIZE);
+              await Promise.all(batch.map(async article => {
+                try {
+                  const html = await get(article.url);
+                  const thumb = extractOgImage(html);
+                  const desc = extractDescription(html);
+                  const published = extractPublished(html);
+                  if (thumb) article.thumb = thumb.replace(/\/t_lazy\//gi, '/');
+                  if (desc) article.desc = desc;
+                  if (published) article.published = published;
+                } catch (e) {
+                  console.warn(`No thumbnail: ${article.url}`);
+                }
+              }));
+              await new Promise(r => setTimeout(r, 200));
+              if (i % 100 === 0) console.log(`  ${i}/${needsThumbs.length} thumbnails processed`);
+            }
+
+            // ---- STEP 3: Backfill descriptions for articles that have a thumb but no desc ----
+            const needsDesc = Array.from(articles.values())
+              .filter(a => a.thumb && !a.desc && hydratable.has(a.url))
+              .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+              .slice(0, MAX_DESC_BACKFILL);
+
+            console.log(`Backfilling descriptions for ${needsDesc.length} articles...`);
+
+            for (let i = 0; i < needsDesc.length; i += BATCH_SIZE) {
+              const batch = needsDesc.slice(i, i + BATCH_SIZE);
+              await Promise.all(batch.map(async article => {
+                try {
+                  const html = await get(article.url);
+                  const desc = extractDescription(html);
+                  if (desc) article.desc = desc;
+                } catch (e) {
+                  console.warn(`Could not fetch desc: ${article.url}`);
+                }
+              }));
+              await new Promise(r => setTimeout(r, 200));
+            }
+
+            // ---- STEP 4: Backfill exact publish timestamps for the recent window ----
+            // Sitemap gives date-only, so same-day posts can't be ordered. Fetch the
+            // article page's JSON-LD datePublished for the newest articles missing it.
+            // Bounded per run; the recent window converges after a run or two.
+            const needsPublished = Array.from(articles.values())
+              .filter(a => !a.published && hydratable.has(a.url))
+              .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+              .slice(0, MAX_PUBLISHED_BACKFILL);
+
+            console.log(`Backfilling publish timestamps for ${needsPublished.length} articles...`);
+
+            for (let i = 0; i < needsPublished.length; i += BATCH_SIZE) {
+              const batch = needsPublished.slice(i, i + BATCH_SIZE);
+              await Promise.all(batch.map(async article => {
+                try {
+                  const html = await get(article.url);
+                  const published = extractPublished(html);
+                  if (published) article.published = published;
+                } catch (e) {
+                  console.warn(`Could not fetch published: ${article.url}`);
+                }
+              }));
+              await new Promise(r => setTimeout(r, 200));
+            }
+
+            // ---- Write full index, sorted newest-first (persistent store + backfill source) ----
+            // Prefer the exact timestamp; fall back to date-only for not-yet-hydrated articles.
+            const arr = Array.from(articles.values())
+              .sort((a, b) => (b.published || b.date || '').localeCompare(a.published || a.date || ''));
+            fs.writeFileSync('articles.json', JSON.stringify(arr));
+            console.log(`Done — ${arr.length} articles written to articles.json`);
+
+            // ---- Write slim index the widget actually loads (newest RECENT_COUNT only) ----
+            // "Read next" only ever surfaces recent stories, so the widget loads
+            // this tiny file instead of the multi-MB full index.
+            const RECENT_COUNT = 300;
+            const recent = arr.slice(0, RECENT_COUNT);
+            fs.writeFileSync('articles-recent.json', JSON.stringify(recent));
+            console.log(`Done — ${recent.length} articles written to articles-recent.json`);
+          }
+
+          main().catch(err => { console.error(err); process.exit(1); });
+          EOF
+
+      - name: Commit and push articles.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add articles.json articles-recent.json
+          git diff --staged --quiet || (git commit -m "chore: update article index [skip ci]" && git push)
