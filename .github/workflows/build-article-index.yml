@@ -61,6 +61,15 @@ jobs:
             'draft','features','free-agency','mailbag','transactions'
           ]);
 
+          // Editorial sections kept OUT of the feed the widget loads. The Falcons
+          // publish German-language stories into the same /news/ path; the CMS tags
+          // them articleSection:"Germany". Verified against the live site: this
+          // matched exactly the 8 German articles out of 77, with no false
+          // positives and no English article caught. Articles in these sections are
+          // still kept in articles.json (so they aren't re-fetched every run) —
+          // they're only excluded from articles-recent.json.
+          const EXCLUDED_SECTIONS = new Set(['Germany']);
+
           function get(url) {
             return new Promise((resolve, reject) => {
               const req = https.get(url, { headers: { 'User-Agent': 'Mozilla/5.0' } }, res => {
@@ -108,6 +117,25 @@ jobs:
             const meta = html.match(/<meta[^>]+property="article:published_time"[^>]+content="([^"]+)"/) ||
                          html.match(/<meta[^>]+content="([^"]+)"[^>]+property="article:published_time"/);
             return meta ? meta[1] : '';
+          }
+
+          // Editorial taxonomy from the page's embedded JSON. A page can carry
+          // several sections (e.g. "News" + "Photos"); return all of them so the
+          // caller can test membership. "keywords" is checked as a fallback
+          // because it carries the same desk name on international stories.
+          function extractSections(html) {
+            const found = new Set();
+            const secRegex = /"articleSection"\s*:\s*"([^"]+)"/g;
+            let m;
+            while ((m = secRegex.exec(html)) !== null) found.add(m[1]);
+            const kw = html.match(/"keywords"\s*:\s*\[([^\]]*)\]/);
+            if (kw) {
+              kw[1].split(',').forEach(function (k) {
+                const v = k.replace(/^\s*"|"\s*$/g, '').trim();
+                if (EXCLUDED_SECTIONS.has(v)) found.add(v);
+              });
+            }
+            return Array.from(found);
           }
 
           function slugOf(url) {
@@ -238,6 +266,9 @@ jobs:
                   if (thumb) article.thumb = thumb.replace(/\/t_lazy\//gi, '/');
                   if (desc) article.desc = desc;
                   if (published) article.published = published;
+                  // Assigned unconditionally (even when empty) so the backfill
+                  // below knows this page has already been checked.
+                  article.sections = extractSections(html);
                 } catch (e) {
                   console.warn(`No thumbnail: ${article.url}`);
                 }
@@ -293,6 +324,28 @@ jobs:
               await new Promise(r => setTimeout(r, 200));
             }
 
+            // ---- STEP 5: Backfill editorial sections for the recent window ----
+            // Needed for articles hydrated before EXCLUDED_SECTIONS existed, whose
+            // thumbs are sticky and so never get re-fetched by STEP 2.
+            const needsSections = Array.from(articles.values())
+              .filter(a => !a.sections && hydratable.has(a.url))
+              .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+              .slice(0, MAX_PUBLISHED_BACKFILL);
+
+            console.log(`Backfilling editorial sections for ${needsSections.length} articles...`);
+
+            for (let i = 0; i < needsSections.length; i += BATCH_SIZE) {
+              const batch = needsSections.slice(i, i + BATCH_SIZE);
+              await Promise.all(batch.map(async article => {
+                try {
+                  article.sections = extractSections(await get(article.url));
+                } catch (e) {
+                  console.warn(`Could not fetch sections: ${article.url}`);
+                }
+              }));
+              await new Promise(r => setTimeout(r, 200));
+            }
+
             // ---- Write full index, sorted newest-first (persistent store + backfill source) ----
             // Prefer the exact timestamp; fall back to date-only for not-yet-hydrated articles.
             const arr = Array.from(articles.values())
@@ -303,9 +356,22 @@ jobs:
             // ---- Write slim index the widget actually loads (newest RECENT_COUNT only) ----
             // "Read next" only ever surfaces recent stories, so the widget loads
             // this tiny file instead of the multi-MB full index.
+            // Filter BEFORE slicing so the widget still gets a full RECENT_COUNT of
+            // eligible stories rather than 300-minus-the-excluded-ones.
             const RECENT_COUNT = 300;
-            const recent = arr.slice(0, RECENT_COUNT);
+            const isExcluded = a => (a.sections || []).some(s => EXCLUDED_SECTIONS.has(s));
+            const excludedCount = arr.filter(isExcluded).length;
+            const recent = arr
+              .filter(a => !isExcluded(a))
+              .slice(0, RECENT_COUNT)
+              .map(function (a) {
+                // The widget never reads the taxonomy — keep the slim file slim.
+                const copy = Object.assign({}, a);
+                delete copy.sections;
+                return copy;
+              });
             fs.writeFileSync('articles-recent.json', JSON.stringify(recent));
+            console.log(`Excluded ${excludedCount} article(s) in sections: ${Array.from(EXCLUDED_SECTIONS).join(', ')}`);
             console.log(`Done — ${recent.length} articles written to articles-recent.json`);
           }
 

@@ -21,6 +21,7 @@ set, verified against the live site, and need no further edits:
 | `--rn-brand` | `#A71930` (Falcons red) | set |
 | `ARTICLE_INDEX_URL` | `https://avis-ignota.github.io/falcons-read-next/articles-recent.json` | set |
 | `CATEGORY_SLUGS` | Eagles defaults + `draft`, `features`, `free-agency`, `mailbag`, `transactions` | audited on live site, both files in sync |
+| `EXCLUDED_SECTIONS` | `Germany` | German-language stories kept out of the feed |
 | `GA4_ID` | `G-XXXXXXXXXX` | **still a placeholder — see below** |
 
 **Remaining step:** put the real GA4 Measurement ID in `read-next.template.html`
@@ -31,19 +32,48 @@ just reports nothing.
 
 A local dry run of the indexer (recent-months scan) produced 77 articles with
 77/77 thumbnails, 75/77 descriptions and 77/77 exact `datePublished`
-timestamps. 23 of those dates had more than one article, which is exactly why
+timestamps, of which 69 were served to the widget and 8 German-language
+articles were filtered out (see below). 23 of those dates had more than one article, which is exactly why
 the timestamp backfill matters. No hub slugs leaked into the index, and the
 widget's `pickNext()` was exercised over all 77 slugs: no self-references, no
 null picks, and both wrap directions behave.
 
-### Known limitation — German-language articles
+### German-language articles are filtered out
 
 The Falcons publish German-language stories (NFL international / the Madrid
-game) into the same `/news/` path, roughly 8 of the 77 recent articles. The CMS
-tags those pages `lang="en-US"` and `og:locale: en-US` just like the English
-ones, so there is no clean signal to filter on — an English reader can get a
-German "read next" card. Options, if it matters: a stopword heuristic on the
-title, or a maintained slug denylist.
+game) into the same `/news/` path — 8 of the 77 recent articles. The CMS tags
+those pages `lang="en-US"` and `og:locale: en-US` exactly like the English ones,
+so there is no language signal to use. It does, however, tag them with an
+editorial section:
+
+```js
+const EXCLUDED_SECTIONS = new Set(['Germany']);
+```
+
+`extractSections()` reads `articleSection` (and `keywords` as a fallback) out of
+the article page's embedded JSON. Verified against the live site: this matched
+exactly the 8 German articles out of 77, with no false positives and no English
+article caught — an independent German-stopword check over titles and
+descriptions agreed on all 8, in both directions.
+
+Two deliberate choices:
+
+- **Excluded articles stay in `articles.json`** but are dropped from
+  `articles-recent.json`, which is the only file the widget loads. Keeping them
+  in the full store means they aren't re-discovered and re-fetched on every run.
+- **The filter runs before the `RECENT_COUNT` slice**, so the widget still gets
+  a full 300 eligible stories rather than 300-minus-the-excluded.
+
+The filter lives only in the workflow — there is deliberately no second copy in
+the widget, so it can't drift the way `CATEGORY_SLUGS` can.
+
+A reader who lands on a German article directly still gets a card: that page
+isn't in the slim index, so the widget's existing "not in index" path surfaces
+the newest English story.
+
+To exclude another desk, add its `articleSection` value to `EXCLUDED_SECTIONS`.
+Sections seen on the Falcons site: `News`, `Photos`, `Depth Chart`,
+`How to Watch`, `Power Rankings`, `In the Community Photos`, `Germany`.
 
 ### Private repo + GitHub Pages
 
