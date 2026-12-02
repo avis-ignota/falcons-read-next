@@ -22,11 +22,11 @@ set, verified against the live site, and need no further edits:
 | `ARTICLE_INDEX_URL` | `https://avis-ignota.github.io/falcons-read-next/articles-recent.json` | set |
 | `CATEGORY_SLUGS` | Eagles defaults + `draft`, `features`, `free-agency`, `mailbag`, `transactions` | audited on live site, both files in sync |
 | `EXCLUDED_SECTIONS` | `Germany` | German-language stories kept out of the feed |
-| `GA4_ID` | `G-XXXXXXXXXX` | **still a placeholder — see below** |
+| `GA4_ID` | `G-Z7E18QKQEM` | set |
 
-**Remaining step:** put the real GA4 Measurement ID in `read-next.template.html`
-(STEP 0). Until then the GA4 block self-disables — the widget still works, it
-just reports nothing.
+**Remaining step:** confirm `C0002` is your Performance Cookies category in
+OneTrust admin (Cookies -> Categories) before launch — custom templates can
+renumber it, and `rnHasRealConsent()` checks for it by name.
 
 ### Verified against the live site
 
